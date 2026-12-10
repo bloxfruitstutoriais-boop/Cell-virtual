@@ -10,8 +10,8 @@ on:
 
 jobs:
   android-env:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 340
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,7 +20,10 @@ jobs:
         run: |
           echo "commit: $(git rev-parse --short HEAD)"
           echo "branch: ${GITHUB_REF_NAME}"
+          echo "arquivo: ${GITHUB_WORKFLOW_REF}"
           echo "kernel: $(uname -r)"
+          echo "--- referências a teddysun ---"
+          git grep -n teddysun || echo "nenhuma"
           echo "--- workflows presentes ---"
           ls -la .github/workflows/
 
@@ -28,64 +31,39 @@ jobs:
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          if [ -z "$TS_AUTHKEY" ]; then
-            echo "::error::secret TAILSCALE_AUTHKEY vazio. Crie em Settings > Secrets and variables > Actions"
-            exit 1
-          fi
+          test -n "$TS_AUTHKEY" || { echo "::error::secret TAILSCALE_AUTHKEY vazio"; exit 1; }
           curl -fsSL https://tailscale.com/install.sh | sh
-          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="android-runner-${GITHUB_RUN_ID}"
-          TS_IP=$(tailscale ip -4 | head -n 1)
-          echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
-          echo "IP Tailscale: $TS_IP"
+          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname=android-runner
+          tailscale ip -4
 
       - name: Preparar binder e adb
         run: |
           K=$(uname -r)
-          echo "kernel: $K"
+          ok() { sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" 2>/dev/null && test -e /dev/binder; }
 
-          MOD=$(find /lib/modules/"$K" -name 'binder_linux.ko*' | head -n 1)
-          echo "módulo: ${MOD:-NÃO ENCONTRADO}"
-          test -n "$MOD" || { echo "::error::binder_linux.ko não existe em /lib/modules/$K"; exit 1; }
-
-          # 1) Modo legado, com devices fixos
-          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" 2>/tmp/m1.log || true
-          if [ -e /dev/binder ]; then
-            echo "binder legado carregado"
+          if ok; then
+            echo "binder já disponível em $K"
           else
-            echo "legado falhou:"; cat /tmp/m1.log || true
-
-            # 2) Modo binderfs (kernels novos): carrega sem parâmetros e monta o binderfs
-            sudo modprobe binder_linux 2>/tmp/m2.log || true
-            sudo mkdir -p /dev/binderfs
-            sudo mount -t binder binder /dev/binderfs 2>/tmp/m3.log || true
-            if [ -e /dev/binderfs/binder-control ]; then
-              echo "binderfs montado em /dev/binderfs"
-              sudo chmod 666 /dev/binderfs/binder-control
-              BINDERFS=1
-            else
-              echo "binderfs falhou:"; cat /tmp/m2.log /tmp/m3.log || true
-            fi
+            sudo apt-get update
+            for p in "linux-modules-extra-$K" "linux-modules-$K" linux-modules-extra-azure linux-modules-azure; do
+              echo "tentando $p"
+              sudo apt-get install -y --no-install-recommends "$p" || true
+              if ok; then echo "binder carregado via $p"; break; fi
+            done
           fi
 
-          if [ ! -e /dev/binder ] && [ -z "${BINDERFS:-}" ]; then
-            echo "::error::binder não disponível no kernel $K"
-            echo "--- lsmod ---"
-            lsmod | grep -i binder || echo "binder ausente"
-            echo "--- lockdown / secure boot ---"
-            cat /sys/kernel/security/lockdown 2>/dev/null || echo "sem arquivo lockdown"
-            mokutil --sb-state 2>/dev/null || true
-            echo "--- dmesg relevante ---"
-            sudo dmesg | grep -iE 'binder|module|signature|verif|lockdown|Key was' | tail -40 || true
+          sudo apt-get install -y --no-install-recommends android-tools-adb \
+            || { curl -fsSL -o /tmp/pt.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip \
+                 && sudo unzip -q -o /tmp/pt.zip -d /opt && sudo ln -sf /opt/platform-tools/adb /usr/local/bin/adb; }
+          adb version
+
+          if ! test -e /dev/binder; then
+            echo "::error::binder indisponível em $K"
+            ls /lib/modules/"$K" || true
+            sudo dmesg | tail -20
             exit 1
           fi
-
-          if [ -n "${BINDERFS:-}" ]; then
-            echo "BINDERFS=1" >> "$GITHUB_ENV"
-          fi
-
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends android-tools-adb
-          adb version
+          ls -la /dev/binder /dev/hwbinder /dev/vndbinder
 
       - name: Resolver imagem
         id: img
@@ -110,35 +88,26 @@ jobs:
             fi
           done
           echo "::error::nenhuma imagem pôde ser puxada"
+          docker info
           exit 1
 
       - name: Iniciar ambiente Android
         run: |
           docker rm -f redroid >/dev/null 2>&1 || true
-
-          # Se usar binderfs, monta o diretório dentro do container também
-          EXTRA_MOUNT=""
-          if [ "${BINDERFS:-}" = "1" ]; then
-            EXTRA_MOUNT="-v /dev/binderfs:/dev/binderfs"
-          fi
-
-          # ADB publicado no IP do Tailscale (acessível pela tailnet), e no localhost
           docker run -d --name redroid \
             --privileged \
             --memory="6g" \
             --memory-swap="6g" \
             --cpus="3.5" \
             --shm-size="2g" \
-            $EXTRA_MOUNT \
-            -p 127.0.0.1:5555:5555 \
-            -p "${TS_IP}:5555:5555" \
+            -p 5555:5555 \
             "${{ steps.img.outputs.image }}" \
             androidboot.use_memfd=1 \
             androidboot.redroid_gpu_mode=guest \
             androidboot.redroid_width=720 \
             androidboot.redroid_height=1280 \
             androidboot.redroid_dpi=320 \
-            androidboot.redroid_fps=30 \
+            androidboot.redroid_fps=60 \
             androidboot.redroid_net_ndns=2 \
             androidboot.redroid_net_dns1=8.8.8.8 \
             androidboot.redroid_net_dns2=1.1.1.1
@@ -150,31 +119,26 @@ jobs:
           for i in $(seq 1 60); do
             adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
             if [ "$(adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
-              echo "online em $((i*10))s"
+              echo "online em ${i}0s"
               adb -s 127.0.0.1:5555 shell getprop ro.build.version.release
               exit 0
             fi
-            if ! docker ps --filter name=redroid --filter status=running | grep -q redroid; then
-              echo "::error::container morreu no boot"
-              docker logs --tail 200 redroid
-              sudo dmesg | tail -40
-              exit 1
-            fi
+            docker ps --filter name=redroid --filter status=running | grep -q redroid \
+              || { echo "::error::container morreu no boot"; docker logs --tail 200 redroid; sudo dmesg | tail -40; exit 1; }
             sleep 10
           done
           echo "::error::não subiu em 10 min"
           docker logs --tail 200 redroid
+          adb -s 127.0.0.1:5555 shell ps -A || true
           sudo dmesg | tail -40
           exit 1
 
       - name: Manter sessão
         run: |
-          echo "::notice::adb connect ${TS_IP}:5555 (pela tailnet)"
+          TS_IP=$(tailscale ip -4 | head -n 1)
+          echo "::notice::adb connect ${TS_IP}:5555"
           while true; do
-            if ! docker ps --filter name=redroid --filter status=running | grep -q redroid; then
-              echo "::error::container morreu"
-              docker logs --tail 200 redroid
-              exit 1
-            fi
+            docker ps --filter name=redroid --filter status=running | grep -q redroid \
+              || { echo "::error::container morreu"; docker logs --tail 200 redroid; exit 1; }
             sleep 60
           done
