@@ -1,0 +1,62 @@
+name: Build e Testes Android
+
+on:
+  workflow_dispatch:
+
+jobs:
+  android-env:
+    runs-on: ubuntu-latest
+    timeout-minutes: 230
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar rede privada
+        uses: tailscale/github-action@v2
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: android-runner
+
+      - name: Preparar módulos do kernel
+        run: |
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          sudo modprobe ashmem_linux || true
+          ls -la /dev/binder* /dev/ashmem || true
+
+      - name: Iniciar ambiente Android
+        run: |
+          docker run -d --name redroid \
+            --privileged \
+            --memory="6g" \
+            --memory-swap="6g" \
+            --cpus="3.5" \
+            --shm-size="2g" \
+            -v /dev/binder:/dev/binder \
+            -v /dev/hwbinder:/dev/hwbinder \
+            -v /dev/vndbinder:/dev/vndbinder \
+            -v /dev/ashmem:/dev/ashmem \
+            -p 5555:5555 \
+            teddysun/redroid:9.0.0-gapps-houdini \
+            androidboot.redroid_gpu_mode=guest \
+            androidboot.redroid_width=720 \
+            androidboot.redroid_height=1280 \
+            androidboot.redroid_dpi=320 \
+            androidboot.redroid_fps=60 \
+            androidboot.redroid_net_dns1=8.8.8.8 \
+            androidboot.redroid_net_dns2=1.1.1.1 \
+            ro.product.cpu.abilist=arm64-v8a,armeabi-v7a,armeabi \
+            ro.product.cpu.abilist64=arm64-v8a \
+            ro.product.cpu.abilist32=armeabi-v7a,armeabi \
+            ro.dalvik.vm.isa.arm64=arm64 \
+            ro.dalvik.vm.isa.arm=arm \
+            ro.enable.native.bridge.exec=1 \
+            ro.dalvik.vm.native.bridge=libhoudini.so \
+            persist.sys.nativebridge=1
+          sleep 15
+          docker ps -a
+
+      - name: Manter sessão e exibir endereço
+        run: |
+          TS_IP=$(tailscale ip -4 | head -n 1)
+          echo "Conexão ADB/Easycontrol: ${TS_IP}:5555"
+          sleep 13200
