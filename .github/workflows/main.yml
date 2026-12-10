@@ -2,143 +2,99 @@ name: Android
 
 on:
   workflow_dispatch:
-    inputs:
-      image:
-        description: "Imagem redroid (vazio = resolve por fallback)"
-        required: false
-        default: ""
+
+permissions:
+  contents: read
 
 jobs:
-  android-env:
+  android-emulator:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Impressão digital da execução
+      - name: Enable KVM
+        shell: bash
         run: |
-          echo "commit: $(git rev-parse --short HEAD)"
-          echo "branch: ${GITHUB_REF_NAME}"
-          echo "arquivo: ${GITHUB_WORKFLOW_REF}"
-          echo "kernel: $(uname -r)"
-          echo "--- referências a teddysun ---"
-          git grep -n teddysun || echo "nenhuma"
-          echo "--- workflows presentes ---"
-          ls -la .github/workflows/
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::O runner não disponibilizou KVM para o emulador Android."
+            exit 1
+          fi
+          sudo chmod 0666 /dev/kvm
+          ls -l /dev/kvm
 
-      - name: Configurar rede privada
+      - name: Connect private Tailscale network
+        shell: bash
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          test -n "$TS_AUTHKEY" || { echo "::error::secret TAILSCALE_AUTHKEY vazio"; exit 1; }
+          set -euo pipefail
+          test -n "$TS_AUTHKEY" || { echo "::error::Secret TAILSCALE_AUTHKEY vazio."; exit 1; }
           curl -fsSL https://tailscale.com/install.sh | sh
-          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname=android-runner
-          tailscale ip -4
+          sudo tailscale up \
+            --auth-key="$TS_AUTHKEY" \
+            --hostname="android-runner-${GITHUB_RUN_ID}" \
+            --accept-dns=false
+          TS_IP="$(tailscale ip -4 | head -n 1)"
+          test -n "$TS_IP"
+          echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
+          echo "Tailscale pronto."
 
-      - name: Preparar binder e adb
-        run: |
-          K=$(uname -r)
-          ok() { sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" 2>/dev/null && test -e /dev/binder; }
+      - name: Start Android Emulator and keep session available
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis_playstore
+          arch: x86_64
+          profile: pixel_7_pro
+          cores: 2
+          ram-size: 3072M
+          emulator-boot-timeout: 600
+          disable-linux-hw-accel: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            DEVICE="$(adb devices | awk '$1 ~ /^emulator-/ && $2 == "device" {print $1; exit}')"
+            test -n "$DEVICE" || { adb devices; echo "::error::Emulador ADB não encontrado."; exit 1; }
 
-          if ok; then
-            echo "binder já disponível em $K"
-          else
-            sudo apt-get update
-            for p in "linux-modules-extra-$K" "linux-modules-$K" linux-modules-extra-azure linux-modules-azure; do
-              echo "tentando $p"
-              sudo apt-get install -y --no-install-recommends "$p" || true
-              if ok; then echo "binder carregado via $p"; break; fi
+            for i in $(seq 1 60); do
+              BOOTED="$(adb -s "$DEVICE" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+              [ "$BOOTED" = "1" ] && break
+              sleep 2
             done
-          fi
+            [ "${BOOTED:-}" = "1" ] || { echo "::error::Android não concluiu o boot."; exit 1; }
 
-          sudo apt-get install -y --no-install-recommends android-tools-adb \
-            || { curl -fsSL -o /tmp/pt.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip \
-                 && sudo unzip -q -o /tmp/pt.zip -d /opt && sudo ln -sf /opt/platform-tools/adb /usr/local/bin/adb; }
-          adb version
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends socat
 
-          if ! test -e /dev/binder; then
-            echo "::error::binder indisponível em $K"
-            ls /lib/modules/"$K" || true
-            sudo dmesg | tail -20
-            exit 1
-          fi
-          ls -la /dev/binder /dev/hwbinder /dev/vndbinder
+            TS_IP="${TAILSCALE_IP:?IP Tailscale não definido}"
+            sudo socat "TCP-LISTEN:5037,bind=$TS_IP,reuseaddr,fork" TCP:127.0.0.1:5037 >/tmp/adb-relay.log 2>&1 &
+            RELAY_PID=$!
+            sleep 2
+            kill -0 "$RELAY_PID" || { cat /tmp/adb-relay.log; echo "::error::Falha ao abrir a conexão ADB privada."; exit 1; }
 
-      - name: Resolver imagem
-        id: img
-        env:
-          REQ: ${{ inputs.image }}
-        run: |
-          if [ -n "$REQ" ]; then
-            docker pull "$REQ" || { echo "::error::falha ao puxar $REQ"; exit 1; }
-            echo "image=$REQ" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          for c in \
-            redroid/redroid:13.0.0-latest \
-            redroid/redroid:12.0.0-latest \
-            redroid/redroid:11.0.0-latest
-          do
-            echo "tentando $c"
-            if docker pull "$c"; then
-              echo "image=$c" >> "$GITHUB_OUTPUT"
-              echo "resolvida: $c"
-              exit 0
-            fi
-          done
-          echo "::error::nenhuma imagem pôde ser puxada"
-          docker info
-          exit 1
+            ANDROID_VERSION="$(adb -s "$DEVICE" shell getprop ro.build.version.release | tr -d '\r')"
+            echo "Android $ANDROID_VERSION ativo no dispositivo $DEVICE."
+            echo "Conexão disponível somente pelo Tailscale em $TS_IP:5037."
 
-      - name: Iniciar ambiente Android
-        run: |
-          docker rm -f redroid >/dev/null 2>&1 || true
-          docker run -d --name redroid \
-            --privileged \
-            --memory="6g" \
-            --memory-swap="6g" \
-            --cpus="3.5" \
-            --shm-size="2g" \
-            -p 5555:5555 \
-            "${{ steps.img.outputs.image }}" \
-            androidboot.use_memfd=1 \
-            androidboot.redroid_gpu_mode=guest \
-            androidboot.redroid_width=720 \
-            androidboot.redroid_height=1280 \
-            androidboot.redroid_dpi=320 \
-            androidboot.redroid_fps=60 \
-            androidboot.redroid_net_ndns=2 \
-            androidboot.redroid_net_dns1=8.8.8.8 \
-            androidboot.redroid_net_dns2=1.1.1.1
-          sleep 5
-          docker ps -a --filter name=redroid
+            {
+              echo "## Android virtual pronto"
+              echo "- Android: $ANDROID_VERSION"
+              echo "- ADB privado: $TS_IP:5037 (Tailscale)"
+              echo "- Dispositivo: $DEVICE"
+              echo "- Para controlar a tela, conecte um computador ao mesmo Tailscale e use ADB + scrcpy."
+              echo "- No computador, defina ADB_SERVER_SOCKET=tcp:$TS_IP:5037, depois rode adb devices e scrcpy -s $DEVICE."
+              echo "- Instale Roblox pela Play Store no emulador. Alguns jogos podem bloquear dispositivos virtuais."
+              echo "- Para desligar a VM, cancele este workflow."
+            } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Validar boot
-        run: |
-          for i in $(seq 1 60); do
-            adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
-            if [ "$(adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
-              echo "online em ${i}0s"
-              adb -s 127.0.0.1:5555 shell getprop ro.build.version.release
-              exit 0
-            fi
-            docker ps --filter name=redroid --filter status=running | grep -q redroid \
-              || { echo "::error::container morreu no boot"; docker logs --tail 200 redroid; sudo dmesg | tail -40; exit 1; }
-            sleep 10
-          done
-          echo "::error::não subiu em 10 min"
-          docker logs --tail 200 redroid
-          adb -s 127.0.0.1:5555 shell ps -A || true
-          sudo dmesg | tail -40
-          exit 1
-
-      - name: Manter sessão
-        run: |
-          TS_IP=$(tailscale ip -4 | head -n 1)
-          echo "::notice::adb connect ${TS_IP}:5555"
-          while true; do
-            docker ps --filter name=redroid --filter status=running | grep -q redroid \
-              || { echo "::error::container morreu"; docker logs --tail 200 redroid; exit 1; }
-            sleep 60
-          done
+            while true; do
+              STATE="$(adb -s "$DEVICE" get-state 2>/dev/null || true)"
+              if [ "$STATE" != "device" ]; then
+                echo "::error::O emulador deixou de responder via ADB."
+                exit 1
+              fi
+              echo "Android ativo: $(date -u '+%H:%M:%S UTC')"
+              sleep 60
+            done
