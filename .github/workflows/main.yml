@@ -43,6 +43,27 @@ jobs:
           echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
           echo "Tailscale pronto."
 
+      - name: Start private VNC display for mobile control
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb x11vnc
+          export DISPLAY=:99
+          echo "DISPLAY=$DISPLAY" >> "$GITHUB_ENV"
+          Xvfb "$DISPLAY" -screen 0 1080x1920x24 -ac -nolisten tcp >/tmp/xvfb.log 2>&1 &
+          sleep 2
+          x11vnc -display "$DISPLAY" -rfbport 5900 -listen "$TAILSCALE_IP" \
+            -nopw -forever -shared -noxdamage -repeat \
+            >/tmp/x11vnc.log 2>&1 &
+          sleep 2
+          if ! ss -ltnH | grep -F "$TAILSCALE_IP:5900" >/dev/null; then
+            cat /tmp/xvfb.log /tmp/x11vnc.log
+            echo "::error::Falha ao iniciar o acesso VNC privado."
+            exit 1
+          fi
+          echo "Tela VNC privada disponível no Tailscale."
+
       - name: Start Android Emulator and keep session available
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -54,6 +75,6 @@ jobs:
           ram-size: 3072M
           emulator-boot-timeout: 600
           disable-linux-hw-accel: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
+          emulator-options: -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
           disable-animations: true
           script: bash scripts/keep-android-emulator.sh

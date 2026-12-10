@@ -35,14 +35,17 @@ fi
 ANDROID_VERSION="$(adb -s "$DEVICE" shell getprop ro.build.version.release | tr -d '\r')"
 echo "Android $ANDROID_VERSION ativo no dispositivo $DEVICE."
 echo "Conexão disponível somente pelo Tailscale em $TS_IP:5037."
+echo "Tela disponível somente pelo Tailscale em $TS_IP:5900."
 
 cat >> "$GITHUB_STEP_SUMMARY" <<EOF
 ## Android virtual pronto
 - Android: $ANDROID_VERSION
 - ADB privado: $TS_IP:5037 (Tailscale)
+- Tela remota privada: $TS_IP:5900 (VNC pelo Tailscale)
 - Dispositivo: $DEVICE
-- Para controlar a tela, conecte um computador ao mesmo Tailscale e use ADB + scrcpy.
-- No computador, defina ADB_SERVER_SOCKET=tcp:$TS_IP:5037, depois rode adb devices e scrcpy -s $DEVICE.
+- No celular Android, entre na mesma conta Tailscale e use um app VNC, como AVNC, para conectar a $TS_IP na porta 5900.
+- O VNC não pede senha; o acesso está limitado à interface privada do Tailscale. Autorize apenas dispositivos seus nessa rede.
+- Em um computador, você ainda pode usar ADB + scrcpy: defina ADB_SERVER_SOCKET=tcp:$TS_IP:5037, depois rode adb devices e scrcpy -s $DEVICE.
 - Instale Roblox pela Play Store no emulador. Alguns jogos podem bloquear dispositivos virtuais.
 - Para desligar a VM, cancele este workflow.
 EOF
