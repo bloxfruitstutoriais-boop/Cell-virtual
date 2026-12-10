@@ -67,12 +67,13 @@ jobs:
       - name: Start Android Emulator and keep session available
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 29
+          api-level: 28
           target: google_apis_playstore
           arch: x86_64
           profile: pixel_3a
           cores: 4
-          ram-size: 4096M
+          ram-size: 8192M
+          heap-size: 2048M
           emulator-boot-timeout: 600
           disable-linux-hw-accel: false
           emulator-options: -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
