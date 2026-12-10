@@ -54,7 +54,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
           disable-animations: true
           script: |
-            set -euo pipefail
+            set -eu
             DEVICE="$(adb devices | awk '$1 ~ /^emulator-/ && $2 == "device" {print $1; exit}')"
             test -n "$DEVICE" || { adb devices; echo "::error::Emulador ADB não encontrado."; exit 1; }
 
