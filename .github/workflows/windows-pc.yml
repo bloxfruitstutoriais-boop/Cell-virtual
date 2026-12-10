@@ -98,26 +98,26 @@ jobs:
           }
 
           $password = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
-          $user = Get-LocalUser -Name "rdpuser" -ErrorAction SilentlyContinue
+          $user = Get-LocalUser -Name "rdpuser1" -ErrorAction SilentlyContinue
           if ($null -eq $user) {
-              New-LocalUser -Name "rdpuser" -Password $password `
+              New-LocalUser -Name "rdpuser1" -Password $password `
                   -Description "Private RDP User" -PasswordNeverExpires
           } else {
-              Set-LocalUser -Name "rdpuser" -Password $password -PasswordNeverExpires $true
-              Enable-LocalUser -Name "rdpuser"
+              Set-LocalUser -Name "rdpuser1" -Password $password -PasswordNeverExpires $true
+              Enable-LocalUser -Name "rdpuser1"
           }
 
-          $userSid = (Get-LocalUser -Name "rdpuser").SID.Value
+          $userSid = (Get-LocalUser -Name "rdpuser1").SID.Value
           $rdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
           $rdpMembers = Get-LocalGroupMember -Group $rdpGroup.Name
           if (!($rdpMembers | Where-Object { $_.SID.Value -eq $userSid })) {
-              Add-LocalGroupMember -Group $rdpGroup.Name -Member "rdpuser"
+              Add-LocalGroupMember -Group $rdpGroup.Name -Member "rdpuser1"
           }
 
           $adminGroup = Get-LocalGroup -SID "S-1-5-32-544"
           $adminMembers = Get-LocalGroupMember -Group $adminGroup.Name
           if (!($adminMembers | Where-Object { $_.SID.Value -eq $userSid })) {
-              Add-LocalGroupMember -Group $adminGroup.Name -Member "rdpuser"
+              Add-LocalGroupMember -Group $adminGroup.Name -Member "rdpuser1"
           }
 
           $registry = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
@@ -213,7 +213,7 @@ jobs:
           ## Windows PC RDP
           - IP: $env:TAILSCALE_IP
           - Port: 3389
-          - Username: rdpuser
+          - Username: rdpuser1
           - Password: GitHub Secret RDP_PASSWORD
           - Access: Tailscale only; NLA enabled
           - System: Windows Server 2025 standard runner
