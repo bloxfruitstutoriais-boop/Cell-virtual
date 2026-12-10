@@ -19,6 +19,9 @@ if [ "$BOOTED" != "1" ]; then
   exit 1
 fi
 
+adb -s "$DEVICE" shell wm size 720x1480
+adb -s "$DEVICE" shell wm density 280
+
 sudo apt-get update -qq
 sudo apt-get install -y --no-install-recommends socat
 
@@ -46,7 +49,8 @@ cat >> "$GITHUB_STEP_SUMMARY" <<EOF
 - No celular Android, entre na mesma conta Tailscale e use um app VNC, como AVNC, para conectar a $TS_IP na porta 5900.
 - O VNC não pede senha; o acesso está limitado à interface privada do Tailscale. Autorize apenas dispositivos seus nessa rede.
 - Em um computador, você ainda pode usar ADB + scrcpy: defina ADB_SERVER_SOCKET=tcp:$TS_IP:5037, depois rode adb devices e scrcpy -s $DEVICE.
-- Instale Roblox pela Play Store no emulador. Alguns jogos podem bloquear dispositivos virtuais.
+- Android 10 usa API 29 e atende ao requisito mínimo publicado pelo Roblox (Android 8 ou superior).
+- Roblox não oferece suporte oficial a máquinas virtuais/computadores na nuvem; instalação, acesso e desempenho podem falhar.
 - Para desligar a VM, cancele este workflow.
 EOF
 
