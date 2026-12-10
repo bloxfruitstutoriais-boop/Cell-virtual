@@ -26,6 +26,41 @@ jobs:
           sudo chmod 0666 /dev/kvm
           ls -l /dev/kvm
 
+      - name: Capture runner diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostics
+          {
+            echo "=== CPU ==="
+            lscpu
+            echo "=== Memory ==="
+            free -h
+            echo "=== KVM ==="
+            ls -l /dev/kvm
+            echo "=== GPU ==="
+            if command -v nvidia-smi >/dev/null 2>&1; then
+              nvidia-smi || echo "nvidia-smi não conseguiu consultar uma GPU."
+            else
+              echo "nvidia-smi não está instalado neste runner."
+            fi
+            ls -la /dev/dri /dev/nvidia* 2>&1 || true
+          } | tee diagnostics/runner.txt
+          {
+            echo "## Recursos do runner"
+            echo '```text'
+            cat diagnostics/runner.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload runner diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-diagnostics
+          path: diagnostics/
+          if-no-files-found: warn
+
       - name: Connect private Tailscale network
         shell: bash
         env:
