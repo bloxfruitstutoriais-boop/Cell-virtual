@@ -1,0 +1,233 @@
+name: Windows PC RDP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-pc:
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    steps:
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $installer = Join-Path $env:TEMP "tailscale.msi"
+          $tailscale = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+
+          if (!(Test-Path $tailscale)) {
+              Invoke-WebRequest -Uri $url -OutFile $installer
+              if (!(Test-Path $installer) -or (Get-Item $installer).Length -eq 0) {
+                  throw "Download do instalador do Tailscale inválido."
+              }
+
+              $process = Start-Process msiexec.exe `
+                  -ArgumentList "/i `"$installer`" /qn /norestart" `
+                  -Wait -PassThru
+              Remove-Item $installer -Force -ErrorAction SilentlyContinue
+              if ($process.ExitCode -notin @(0, 3010)) {
+                  throw "Falha ao instalar o Tailscale: $($process.ExitCode)"
+              }
+          }
+
+          if (!(Test-Path $tailscale)) {
+              throw "Tailscale.exe não encontrado após a instalação."
+          }
+
+          $service = Get-Service -Name Tailscale -ErrorAction Stop
+          if ($service.Status -ne "Running") {
+              Start-Service Tailscale
+          }
+
+      - name: Connect private Tailscale network
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+              throw "Configure o secret TAILSCALE_AUTHKEY no repositório Cell-virtual."
+          }
+
+          $tailscale = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+          $ip = (& $tailscale ip -4 2>$null | Select-Object -First 1)
+          if ([string]::IsNullOrWhiteSpace($ip)) {
+              & $tailscale up `
+                  "--auth-key=$($env:TAILSCALE_AUTHKEY)" `
+                  "--hostname=windows-cell-$($env:GITHUB_RUN_ID)" `
+                  "--accept-dns=false"
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Falha ao conectar o runner ao Tailscale."
+              }
+          }
+
+          $ip = $null
+          for ($i = 0; $i -lt 30; $i++) {
+              $result = & $tailscale ip -4 2>$null
+              $ip = ($result | Select-Object -First 1)
+              if (![string]::IsNullOrWhiteSpace($ip)) {
+                  $ip = $ip.Trim()
+                  break
+              }
+              Start-Sleep -Seconds 2
+          }
+          if (!$ip) {
+              throw "O Tailscale não atribuiu um IP ao runner."
+          }
+          "TAILSCALE_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Tailscale conectado."
+
+      - name: Configure secure RDP
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+              throw "O runner precisa executar com permissões administrativas."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+              throw "Configure o secret RDP_PASSWORD no repositório Cell-virtual."
+          }
+
+          $password = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          $user = Get-LocalUser -Name "rdpuser" -ErrorAction SilentlyContinue
+          if ($null -eq $user) {
+              New-LocalUser -Name "rdpuser" -Password $password `
+                  -Description "Private RDP User" -PasswordNeverExpires
+          } else {
+              Set-LocalUser -Name "rdpuser" -Password $password -PasswordNeverExpires $true
+              Enable-LocalUser -Name "rdpuser"
+          }
+
+          $userSid = (Get-LocalUser -Name "rdpuser").SID.Value
+          $rdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
+          $rdpMembers = Get-LocalGroupMember -Group $rdpGroup.Name
+          if (!($rdpMembers | Where-Object { $_.SID.Value -eq $userSid })) {
+              Add-LocalGroupMember -Group $rdpGroup.Name -Member "rdpuser"
+          }
+
+          $adminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+          $adminMembers = Get-LocalGroupMember -Group $adminGroup.Name
+          if (!($adminMembers | Where-Object { $_.SID.Value -eq $userSid })) {
+              Add-LocalGroupMember -Group $adminGroup.Name -Member "rdpuser"
+          }
+
+          $registry = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
+          Set-ItemProperty -Path $registry -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path "$registry\WinStations\RDP-Tcp" `
+              -Name "UserAuthentication" -Value 1
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+
+          Get-NetFirewallRule -Name "Tailscale-RDP-TCP" `
+              -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          New-NetFirewallRule -Name "Tailscale-RDP-TCP" `
+              -DisplayName "RDP through Tailscale" -Direction Inbound `
+              -Protocol TCP -LocalPort 3389 -RemoteAddress "100.64.0.0/10" `
+              -Action Allow -Profile Any
+
+      - name: Test RDP listener
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $listening = $false
+          for ($i = 0; $i -lt 20; $i++) {
+              $listener = Get-NetTCPConnection -LocalPort 3389 `
+                  -State Listen -ErrorAction SilentlyContinue
+              if ($listener) {
+                  $listening = $true
+                  break
+              }
+              Start-Sleep -Seconds 3
+          }
+          if (!$listening) {
+              throw "O serviço RDP não está ouvindo na porta 3389."
+          }
+          Write-Host "RDP está ouvindo."
+
+      - name: Collect runner hardware diagnostics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $os = Get-CimInstance Win32_OperatingSystem
+          $computer = Get-CimInstance Win32_ComputerSystem
+          $processors = @(Get-CimInstance Win32_Processor)
+          $videoControllers = @(Get-CimInstance Win32_VideoController)
+          $volume = Get-Volume -DriveLetter C
+          $coreCount = ($processors | Measure-Object -Property NumberOfCores -Sum).Sum
+          $threadCount = ($processors | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
+          $ramGb = [math]::Round($computer.TotalPhysicalMemory / 1GB, 2)
+          $diskTotalGb = [math]::Round($volume.Size / 1GB, 2)
+          $diskFreeGb = [math]::Round($volume.SizeRemaining / 1GB, 2)
+          $cpuNames = ($processors | ForEach-Object { $_.Name.Trim() }) -join "; "
+          $gpuNames = if ($videoControllers.Count -gt 0) {
+              ($videoControllers | ForEach-Object {
+                  $memory = if ($_.AdapterRAM) {
+                      "{0:N2} GB" -f ($_.AdapterRAM / 1GB)
+                  } else {
+                      "não informado"
+                  }
+                  "- $($_.Name) (VRAM reportada: $memory)"
+              }) -join "`n"
+          } else {
+              "- Nenhum adaptador de vídeo informado pelo Windows"
+          }
+
+          $report = @"
+          ## Hardware real do runner
+          - Sistema: $($os.Caption), build $($os.BuildNumber)
+          - CPU: $cpuNames
+          - Núcleos: $coreCount cores / $threadCount threads
+          - RAM total: $ramGb GB
+          - Unidade C: $diskTotalGb GB total, $diskFreeGb GB livres
+          - Adaptador(es) gráfico(s):
+          $gpuNames
+          "@
+
+          $diagnosticsDirectory = Join-Path $env:GITHUB_WORKSPACE "diagnostics"
+          New-Item -ItemType Directory -Force -Path $diagnosticsDirectory | Out-Null
+          $report | Set-Content -Path (Join-Path $diagnosticsDirectory "runner-hardware.txt") -Encoding utf8
+          Write-Host $report
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report
+
+      - name: Upload runner hardware diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-hardware
+          path: diagnostics/runner-hardware.txt
+          if-no-files-found: warn
+
+      - name: Display connection details
+        shell: pwsh
+        run: |
+          $summary = @"
+          ## Windows PC RDP
+          - IP: $env:TAILSCALE_IP
+          - Port: 3389
+          - Username: rdpuser
+          - Password: GitHub Secret RDP_PASSWORD
+          - Access: Tailscale only; NLA enabled
+          - System: Windows Server 2025 standard runner
+          - Roblox: use the official download page; Windows Server and cloud VMs are not officially listed as supported, so installation/gameplay are not guaranteed.
+          "@
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+          Write-Host "Configuração RDP concluída."
+
+      - name: Keep session alive
+        shell: pwsh
+        run: |
+          # 350 min leaves a safety margin under the 360-minute job limit.
+          $end = (Get-Date).AddMinutes(350)
+          while ((Get-Date) -lt $end) {
+              Write-Host "Ativo: $(Get-Date -Format 'HH:mm:ss')"
+              Start-Sleep -Seconds 60
+          }
