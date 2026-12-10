@@ -2,6 +2,11 @@ name: Android
 
 on:
   workflow_dispatch:
+    inputs:
+      image:
+        description: "Imagem redroid (vazio = resolve por fallback)"
+        required: false
+        default: ""
 
 jobs:
   android-env:
@@ -16,7 +21,8 @@ jobs:
           echo "commit: $(git rev-parse --short HEAD)"
           echo "branch: ${GITHUB_REF_NAME}"
           echo "arquivo: ${GITHUB_WORKFLOW_REF}"
-          echo "--- referências a teddysun no repo ---"
+          echo "kernel: $(uname -r)"
+          echo "--- referências a teddysun ---"
           git grep -n teddysun || echo "nenhuma"
           echo "--- workflows presentes ---"
           ls -la .github/workflows/
@@ -25,19 +31,50 @@ jobs:
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
+          test -n "$TS_AUTHKEY" || { echo "::error::secret TAILSCALE_AUTHKEY vazio"; exit 1; }
           curl -fsSL https://tailscale.com/install.sh | sh
-          sudo tailscale up --authkey="${TS_AUTHKEY}" --hostname=android-runner
+          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname=android-runner
+          tailscale ip -4
 
-      - name: Instalar binder e adb
+      - name: Preparar binder e adb
         run: |
-          sudo apt-get update
-          sudo apt-get install -y "linux-modules-extra-$(uname -r)" android-tools-adb
-          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
-          test -e /dev/binder || { echo "::error::/dev/binder ausente"; dmesg | tail -30; exit 1; }
+          K=$(uname -r)
+          ok() { sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" 2>/dev/null && test -e /dev/binder; }
+
+          if ok; then
+            echo "binder já disponível em $K"
+          else
+            sudo apt-get update
+            for p in "linux-modules-extra-$K" "linux-modules-$K" linux-modules-extra-azure linux-modules-azure; do
+              echo "tentando $p"
+              sudo apt-get install -y --no-install-recommends "$p" || true
+              if ok; then echo "binder carregado via $p"; break; fi
+            done
+          fi
+
+          sudo apt-get install -y --no-install-recommends android-tools-adb \
+            || { curl -fsSL -o /tmp/pt.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip \
+                 && sudo unzip -q -o /tmp/pt.zip -d /opt && sudo ln -sf /opt/platform-tools/adb /usr/local/bin/adb; }
+          adb version
+
+          if ! test -e /dev/binder; then
+            echo "::error::binder indisponível em $K"
+            ls /lib/modules/"$K" || true
+            sudo dmesg | tail -20
+            exit 1
+          fi
+          ls -la /dev/binder /dev/hwbinder /dev/vndbinder
 
       - name: Resolver imagem
         id: img
+        env:
+          REQ: ${{ inputs.image }}
         run: |
+          if [ -n "$REQ" ]; then
+            docker pull "$REQ" || { echo "::error::falha ao puxar $REQ"; exit 1; }
+            echo "image=$REQ" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           for c in \
             redroid/redroid:13.0.0-latest \
             redroid/redroid:12.0.0-latest \
@@ -56,6 +93,7 @@ jobs:
 
       - name: Iniciar ambiente Android
         run: |
+          docker rm -f redroid >/dev/null 2>&1 || true
           docker run -d --name redroid \
             --privileged \
             --memory="6g" \
@@ -73,20 +111,26 @@ jobs:
             androidboot.redroid_net_ndns=2 \
             androidboot.redroid_net_dns1=8.8.8.8 \
             androidboot.redroid_net_dns2=1.1.1.1
+          sleep 5
+          docker ps -a --filter name=redroid
 
       - name: Validar boot
         run: |
           for i in $(seq 1 60); do
-            adb connect 127.0.0.1:5555 || true
+            adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
             if [ "$(adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
-              echo "online"
+              echo "online em ${i}0s"
+              adb -s 127.0.0.1:5555 shell getprop ro.build.version.release
               exit 0
             fi
+            docker ps --filter name=redroid --filter status=running | grep -q redroid \
+              || { echo "::error::container morreu no boot"; docker logs --tail 200 redroid; sudo dmesg | tail -40; exit 1; }
             sleep 10
           done
-          echo "::error::não subiu"
+          echo "::error::não subiu em 10 min"
           docker logs --tail 200 redroid
-          dmesg | tail -50
+          adb -s 127.0.0.1:5555 shell ps -A || true
+          sudo dmesg | tail -40
           exit 1
 
       - name: Manter sessão
