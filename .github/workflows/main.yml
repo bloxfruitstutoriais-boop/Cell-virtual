@@ -1,4 +1,4 @@
-name: Build e Testes Android
+name: Android
 
 on:
   workflow_dispatch:
@@ -8,6 +8,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Impressão digital da execução
+        run: |
+          echo "commit: $(git rev-parse --short HEAD)"
+          echo "branch: ${GITHUB_REF_NAME}"
+          echo "arquivo: ${GITHUB_WORKFLOW_REF}"
+          echo "--- referências a teddysun no repo ---"
+          git grep -n teddysun || echo "nenhuma"
+          echo "--- workflows presentes ---"
+          ls -la .github/workflows/
+
       - name: Configurar rede privada
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
@@ -20,7 +33,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y "linux-modules-extra-$(uname -r)" android-tools-adb
           sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
-          ls -la /dev/binder /dev/hwbinder /dev/vndbinder
+          test -e /dev/binder || { echo "::error::/dev/binder ausente"; dmesg | tail -30; exit 1; }
+
+      - name: Resolver imagem
+        id: img
+        run: |
+          for c in \
+            redroid/redroid:13.0.0-latest \
+            redroid/redroid:12.0.0-latest \
+            redroid/redroid:11.0.0-latest
+          do
+            echo "tentando $c"
+            if docker pull "$c"; then
+              echo "image=$c" >> "$GITHUB_OUTPUT"
+              echo "resolvida: $c"
+              exit 0
+            fi
+          done
+          echo "::error::nenhuma imagem pôde ser puxada"
+          docker info
+          exit 1
 
       - name: Iniciar ambiente Android
         run: |
@@ -31,7 +63,7 @@ jobs:
             --cpus="3.5" \
             --shm-size="2g" \
             -p 5555:5555 \
-            redroid/redroid:13.0.0-latest \
+            "${{ steps.img.outputs.image }}" \
             androidboot.use_memfd=1 \
             androidboot.redroid_gpu_mode=guest \
             androidboot.redroid_width=720 \
@@ -47,25 +79,22 @@ jobs:
           for i in $(seq 1 60); do
             adb connect 127.0.0.1:5555 || true
             if [ "$(adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
-              echo "Android online"
+              echo "online"
               exit 0
             fi
             sleep 10
           done
-          echo "Falhou o boot"
+          echo "::error::não subiu"
           docker logs --tail 200 redroid
-          sudo dmesg | tail -50
+          dmesg | tail -50
           exit 1
 
-      - name: Manter sessão e exibir endereço
+      - name: Manter sessão
         run: |
           TS_IP=$(tailscale ip -4 | head -n 1)
           echo "::notice::adb connect ${TS_IP}:5555"
           while true; do
-            if ! docker ps --filter name=redroid --filter status=running | grep -q redroid; then
-              echo "Container morreu"
-              docker logs --tail 200 redroid
-              exit 1
-            fi
+            docker ps --filter name=redroid --filter status=running | grep -q redroid \
+              || { echo "::error::container morreu"; docker logs --tail 200 redroid; exit 1; }
             sleep 60
           done
